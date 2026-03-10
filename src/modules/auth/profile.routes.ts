@@ -1,24 +1,30 @@
-// Profile routes
-
 import { Router } from "express";
 import multer from "multer";
-import { execSync } from "child_process";
-import { readFileSync, mkdirSync } from "fs";
-import { extname, join } from "path";
+import { execSync, } from "child_process";
+import { writeFileSync, unlinkSync } from "fs";
+import { extname } from "path";
+import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { db } from "../../db/index.js";
 import { users } from "../../db/schema/index.js";
 import { eq } from "drizzle-orm";
 import { authenticate } from "../../middleware/auth.js";
 
 const router = Router();
-
-// All profile routes require auth
 router.use(authenticate);
 
-// Multer config for file uploads
+// ---- S3 Client ----
+// On EC2 with an IAM role, credentials are automatic.
+// Locally, uses ~/.aws/credentials from `aws configure`.
+const s3 = new S3Client({
+  region: process.env.AWS_REGION || "us-east-2",
+});
+const S3_BUCKET = process.env.S3_BUCKET;
+
+// Multer stores in memory since we upload to S3
 const upload = multer({
-  dest: "./uploads/resumes",
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ext = extname(file.originalname).toLowerCase();
     if ([".pdf", ".txt", ".md"].includes(ext)) {
@@ -29,7 +35,7 @@ const upload = multer({
   },
 });
 
-// Helper: format user for API response (snake_case for frontend compat)
+// Helper: format user for API response
 export function formatUser(user: any) {
   return {
     id: user.id,
@@ -46,6 +52,20 @@ export function formatUser(user: any) {
     created_at: user.createdAt,
     updated_at: user.updatedAt,
   };
+}
+
+// Helper: extract text from PDF buffer
+function extractTextFromPDF(buffer: Buffer): string {
+  const tmpPath = `/tmp/resume_${Date.now()}.pdf`;
+  writeFileSync(tmpPath, buffer);
+  try {
+    const text = execSync(`pdftotext -layout "${tmpPath}" -`).toString().trim();
+    unlinkSync(tmpPath);
+    return text;
+  } catch {
+    try { unlinkSync(tmpPath); } catch {}
+    return "";
+  }
 }
 
 // GET /api/profile
@@ -92,7 +112,7 @@ router.patch("/", async (req, res) => {
   res.json({ data: formatUser(user) });
 });
 
-// POST /api/profile/resume (file upload)
+// POST /api/profile/resume (file upload → S3)
 router.post("/resume", upload.single("resume"), async (req, res) => {
   const file = req.file;
   if (!file) {
@@ -101,24 +121,31 @@ router.post("/resume", upload.single("resume"), async (req, res) => {
   }
 
   const ext = extname(file.originalname).toLowerCase();
-  let resumeText = "";
+  const s3Key = `resumes/${req.userId!}/${Date.now()}${ext}`;
 
+  // Upload to S3
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: s3Key,
+      Body: file.buffer,
+      ContentType: file.mimetype,
+    })
+  );
+
+  // Extract text
+  let resumeText = "";
   if (ext === ".txt" || ext === ".md") {
-    resumeText = readFileSync(file.path, "utf-8");
+    resumeText = file.buffer.toString("utf-8");
   } else if (ext === ".pdf") {
-    try {
-      resumeText = execSync(`pdftotext -layout "${file.path}" -`)
-        .toString()
-        .trim();
-    } catch {
-      resumeText = "";
-    }
+    resumeText = extractTextFromPDF(file.buffer);
   }
 
+  // Save S3 key to database
   const [user] = await db
     .update(users)
     .set({
-      resumeUrl: file.path,
+      resumeUrl: s3Key,
       resumeText,
       updatedAt: new Date(),
     })
@@ -129,6 +156,28 @@ router.post("/resume", upload.single("resume"), async (req, res) => {
     data: formatUser(user),
     message: "resume uploaded successfully",
   });
+});
+
+// GET /api/profile/resume/download (presigned URL)
+router.get("/resume/download", async (req, res) => {
+  const [user] = await db
+    .select({ resumeUrl: users.resumeUrl })
+    .from(users)
+    .where(eq(users.id, req.userId!))
+    .limit(1);
+
+  if (!user?.resumeUrl) {
+    res.status(404).json({ error: "no resume uploaded" });
+    return;
+  }
+
+  const command = new GetObjectCommand({
+    Bucket: S3_BUCKET,
+    Key: user.resumeUrl,
+  });
+  const downloadUrl = await getSignedUrl(s3, command, { expiresIn: 900 });
+
+  res.json({ data: { url: downloadUrl } });
 });
 
 // POST /api/profile/resume/text
